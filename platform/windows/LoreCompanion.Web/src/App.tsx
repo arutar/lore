@@ -54,7 +54,7 @@ type HostMessage = InitMessage
   | ({ type: "selection" } & Partial<ChangeSummary>)
   | { type: "progress"; text: string }
   | { type: "complete"; text: string; warning?: boolean }
-  | { type: "error"; text: string; accessDenied?: boolean }
+  | { type: "error"; text: string; accessDenied?: boolean; signIn?: boolean }
   | ChoiceMessage
   | { type: "accounts"; items: StoredAccount[] }
   | { type: "directory"; path: string }
@@ -412,6 +412,7 @@ export default function App() {
   const [logs, setLogs] = useState<string[]>([]);
   const [error, setError] = useState("");
   const [accessDenied, setAccessDenied] = useState(false);
+  const [signIn, setSignIn] = useState(false);
   const [success, setSuccess] = useState("");
   const [warning, setWarning] = useState(false);
   const [statuses, setStatuses] = useState<Record<string, number>>({});
@@ -522,6 +523,7 @@ export default function App() {
         setRunning(false);
         setError(data.text);
         setAccessDenied(Boolean(data.accessDenied));
+        setSignIn(Boolean(data.signIn));
       }
     };
     window.chrome?.webview?.addEventListener("message", receive);
@@ -667,7 +669,7 @@ export default function App() {
         </div>}
         {running && config.operation === Operation.Commit && <CommitActivity update={commitProgress} selected={selected} />}
         {running && config.operation !== Operation.Commit && <div className="progress" role="progressbar" aria-label="Running operation"><span /></div>}
-        {error && <div className="alert error" role="alert"><img src={errorIcon} alt="" /><div className="alert-content"><span>{error}</span>{accessDenied && <button className="button secondary error-action" type="button" onClick={() => post({ type: "accounts-open" })}>Sign in with another account</button>}</div></div>}
+        {error && <div className="alert error" role="alert"><img src={errorIcon} alt="" /><div className="alert-content"><span>{error}</span>{(accessDenied || signIn) && <button className="button secondary error-action" type="button" onClick={() => post({ type: "accounts-open" })}>{signIn ? "Sign in" : "Sign in with another account"}</button>}</div></div>}
         {success && <div className={`alert ${warning ? "warning" : "success"}`} role="status"><img src={warning ? warningIcon : successIcon} alt="" /><span>{success}</span></div>}
         {config.operation === Operation.Commit && error && logs.length > 0 && <details><summary>Operation log</summary><pre className="output">{logs.join("\n")}</pre></details>}
         {logs.length > 0 && config.operation !== Operation.Commit && config.operation !== Operation.History && <pre className="output" aria-live="polite">{logs.join("\n")}</pre>}

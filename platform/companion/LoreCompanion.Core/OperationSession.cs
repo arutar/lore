@@ -241,9 +241,17 @@ public sealed class OperationSession
         {
             running = false;
             Log($"message failed: {exception}");
-            Send(new { type = "error", text = OperationError.UserMessage(exception, request.Operation), accessDenied = OperationError.IsAccessDenied(exception, request.Operation) });
+            SendError(exception);
         }
     }
+
+    private void SendError(Exception exception) => Send(new
+    {
+        type = "error",
+        text = OperationError.UserMessage(exception, request.Operation),
+        accessDenied = OperationError.IsAccessDenied(exception, request.Operation),
+        signIn = OperationError.NeedsSignIn(exception),
+    });
 
     // The files the commit would record, folded into folders. The page gets the folder tree and the
     // files themselves for a small list; a large one gets pages as folders open, so the window
@@ -433,7 +441,8 @@ public sealed class OperationSession
         }
         catch (Exception exception)
         {
-            Send(new { type = "error", text = OperationError.UserMessage(exception, request.Operation), accessDenied = OperationError.IsAccessDenied(exception, request.Operation) });
+            Log($"{request.Operation} failed: {exception}");
+            SendError(exception);
         }
         finally
         {

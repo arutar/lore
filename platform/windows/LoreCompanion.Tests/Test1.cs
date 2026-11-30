@@ -144,6 +144,18 @@ public sealed class RequestContractTests
     }
 
     [TestMethod]
+    public void CommitWithoutASavedSignInAsksToSignIn()
+    {
+        // A working copy cloned anonymously from a public repository has no identity to commit as.
+        var error = new Exception("No commit identity configured; pass --identity or set identity in .lore/config.toml");
+        var message = OperationError.UserMessage(error, CompanionOperation.Commit);
+        StringAssert.Contains(message, "Sign in to commit");
+        Assert.DoesNotContain("--identity", message);
+        Assert.IsTrue(OperationError.NeedsSignIn(error));
+        Assert.IsFalse(OperationError.NeedsSignIn(new Exception("HTTP 403 Forbidden")));
+    }
+
+    [TestMethod]
     public void MissingLocalFileDoesNotOfferSignIn()
     {
         var error = new FileNotFoundException("Local configuration file not found");

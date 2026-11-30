@@ -17,6 +17,8 @@
 - 0.4.1 — адрес клиента на Linux: Caddy в сети хоста (`compose.caddy-host.yaml`), control plane и Keycloak на loopback-портах 18081/18082; на Windows `setup.ps1 -Mcp internal` отклоняется.
 - 0.4.2 — слияние upstream до 486a5404 (события кодируются по позиции, предела в 256 больше нет; свой клиент DynamoDB/S3 вместо AWS SDK; переименование репозиториев). Прогресс проверки push — своё событие форка `ForkBranchPushVerifyProgress` с тегом 65536 (`LORE_EVENT_FORK_BRANCH_PUSH_VERIFY_PROGRESS`); `Progress` снова как в upstream. События форка объявляются последними, с тегами от 65536, чтобы теги upstream не сдвигались; это проверяет `fork_event_tags_stay_above_upstream` в `lore-capi`. Companion узнаёт событие по тегу (LoreVcs его не знает).
 
+- Следующий (не выпущен) — Commit без сохранённого входа (рабочая копия склонирована анонимно из публичного репозитория) просит войти и показывает кнопку «Sign in», вместо «The revision could not be created»; ошибка операции пишется в `%LOCALAPPDATA%\Lore\companion.log`.
+
 Замеры загрузки 703 009 файлов — в разделе Performance основного README.
 
 ## Цель

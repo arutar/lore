@@ -11,6 +11,8 @@ public static class OperationError
         if (exception is UnauthorizedAccessException) return "Windows could not access the selected path. Check the folder permissions.";
 
         var message = exception.Message;
+        if (NeedsSignIn(exception))
+            return "Sign in to commit: a revision records who made it, and this computer has no saved sign-in for the server. The repository could be read without one. Sign in, then commit again; the selected files stay as they are.";
         if (Contains(message, "protocol", "was not recognized"))
             return "This repository URL uses an unsupported protocol. Check the server URL and the Lore client configuration.";
         if (Contains(message, "code_challenge") || Contains(message, "pkce"))
@@ -57,6 +59,11 @@ public static class OperationError
             _ => "The operation could not be completed. Check the repository and try again.",
         };
     }
+
+    /// <summary>The operation needs a sign-in that this computer doesn't have, as a commit to a
+    /// server that authenticates does: Lore refuses it with MissingIdentity (110).</summary>
+    public static bool NeedsSignIn(Exception exception) =>
+        exception is LoreVcs.LoreError { ReturnCode: 110 } || Contains(exception.Message, "no commit identity");
 
     public static bool IsAccessDenied(Exception exception, CompanionOperation operation)
     {
