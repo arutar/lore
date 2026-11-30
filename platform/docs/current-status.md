@@ -1,6 +1,6 @@
 # Текущее состояние Lore Platform
 
-Обновлено 2026-11-27, к релизу `platform-v0.4.2`: слияние upstream до 486a5404; прогресс проверки push — своё событие форка `ForkBranchPushVerifyProgress` (тег 65536).
+Обновлено 2026-11-30, к релизу `platform-v0.4.3`: Commit без сохранённого входа просит войти.
 
 История по версиям — `platform/docs/releases/`. Коротко:
 - 0.2.4–0.2.5 — окно Commit для сотен тысяч файлов (дерево папок, страницы, поиск), прогресс коммита и отправки, удаление репозитория администратором;
@@ -16,8 +16,7 @@
 - 0.4.0 — клиент для Linux: companion на GTK/WebKitGTK с окнами Windows-клиента, меню и значки статуса в GNOME Files, Nemo, Caja (расширение на Python) и Dolphin (плагины KF5/KF6), пакеты для Rocky/RHEL 9, Ubuntu 24.04, Debian 13 (`linux-client.yml`); слияние upstream до 2b12dd47; прогресс отправки в Windows Companion снова верный (LoreVcs 0.14.0). В CI пропускается тест upstream `idle_heaps_are_reaped`: на раннерах GitHub он падает, на Rocky 9 проходит.
 - 0.4.1 — адрес клиента на Linux: Caddy в сети хоста (`compose.caddy-host.yaml`), control plane и Keycloak на loopback-портах 18081/18082; на Windows `setup.ps1 -Mcp internal` отклоняется.
 - 0.4.2 — слияние upstream до 486a5404 (события кодируются по позиции, предела в 256 больше нет; свой клиент DynamoDB/S3 вместо AWS SDK; переименование репозиториев). Прогресс проверки push — своё событие форка `ForkBranchPushVerifyProgress` с тегом 65536 (`LORE_EVENT_FORK_BRANCH_PUSH_VERIFY_PROGRESS`); `Progress` снова как в upstream. События форка объявляются последними, с тегами от 65536, чтобы теги upstream не сдвигались; это проверяет `fork_event_tags_stay_above_upstream` в `lore-capi`. Companion узнаёт событие по тегу (LoreVcs его не знает).
-
-- Следующий (не выпущен) — Commit без сохранённого входа (рабочая копия склонирована анонимно из публичного репозитория) просит войти и показывает кнопку «Sign in», вместо «The revision could not be created»; ошибка операции пишется в `%LOCALAPPDATA%\Lore\companion.log`.
+- 0.4.3 — Commit без сохранённого входа (рабочая копия склонирована анонимно из публичного репозитория) просит войти и показывает кнопку «Sign in», вместо «The revision could not be created»; ошибка операции пишется в `%LOCALAPPDATA%\Lore\companion.log`.
 
 Замеры загрузки 703 009 файлов — в разделе Performance основного README.
 
