@@ -136,3 +136,10 @@ span.caret { cursor: inherit; }
 
 .commit-activity { display: grid; gap: 8px; }
 .commit-activity progress { width: 100%; accent-color: var(--accent); }
+
+/* Commit: who the revision is recorded as, and the check of what that account may do. */
+.account-line { align-self: flex-start; margin-left: auto; padding-top: 2px; color: var(--muted); font-size: 11px; white-space: nowrap; }
+.account-line b { color: var(--text); font-weight: 600; }
+.link-button { padding: 0; border: 0; background: none; color: var(--accent); font: inherit; font-weight: 600; cursor: pointer; }
+.link-button:disabled { cursor: default; opacity: .5; }
+.alert.info { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--panel)); color: var(--text); }

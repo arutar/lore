@@ -42,6 +42,11 @@ public sealed class OperationSession
     private bool running;
     private CancellationTokenSource? signInCancellation;
     private CommitList? changes;
+    // Commit: what the selected account may do in the repository, null until checked. A newer check
+    // replaces an older one still running (accessVersion), as after an account change.
+    private AccessCheck? access;
+    private int accessVersion;
+    private IDisposable? accountsWatch;
     // The files a ChoiceRequired question is about; the page shows the first few and answers by
     // choice alone.
     private string[] pendingChoice = [];
@@ -111,7 +116,23 @@ public sealed class OperationSession
                         theme = settings.Theme,
                     });
                     if (request.Operation == CompanionOperation.Accounts) await SendAccounts();
-                    if (request.Operation == CompanionOperation.Commit) await SendCommitCandidates();
+                    if (request.Operation == CompanionOperation.Commit)
+                    {
+                        // The check and the list run side by side; the window waits for neither.
+                        _ = CheckAccess(signInIfNeeded: true);
+                        accountsWatch ??= AccountActivity.WatchAccounts(() => host.Post(AccountsChangedMessage));
+                        await SendCommitCandidates();
+                    }
+                    break;
+                case "accounts-changed":
+                    // Another window signed in, signed out or picked another account: check again,
+                    // unless a commit runs (Accounts refuses to change its server's sign-in then).
+                    if (request.Operation == CompanionOperation.Commit && !running) await CheckAccess(signInIfNeeded: false);
+                    break;
+                case "sign-in":
+                    if (running) break;
+                    if (request.Operation == CompanionOperation.Commit) await CheckAccess(signInIfNeeded: true, signInFirst: true);
+                    else if (request.Operation == CompanionOperation.Clone) await SignInAndClone();
                     break;
                 case "browse":
                     if (request.Operation != CompanionOperation.Clone) break;
@@ -133,9 +154,10 @@ public sealed class OperationSession
                     break;
                 case "accounts-add":
                     if (running) break;
+                    var remoteUrl = root.GetProperty("remoteUrl").GetString() ?? "";
+                    RefuseWhileCommitting(Uri.TryCreate(remoteUrl.Trim(), UriKind.Absolute, out var remote) ? [remote.Host] : []);
                     running = true;
-                    var signIn = await LoreAccounts.Add(root.GetProperty("remoteUrl").GetString() ?? "",
-                        text => Send(new { type = "progress", text }), SignIn);
+                    var signIn = await LoreAccounts.Add(remoteUrl, text => Send(new { type = "progress", text }), SignIn);
                     running = false;
                     await SendAccounts();
                     Send(new { type = "complete", text = LoreAccounts.SignInMessage(signIn) });
@@ -143,6 +165,7 @@ public sealed class OperationSession
                 case "accounts-select":
                     if (running) break;
                     if (string.IsNullOrEmpty(request.ServerKey())) throw new InvalidDataException("The Lore server is unknown");
+                    RefuseWhileCommitting([request.ServerKey()]);
                     running = true;
                     settings.SelectAccount(request.ServerKey(), root.GetProperty("userId").GetString() ?? "");
                     running = false;
@@ -151,6 +174,8 @@ public sealed class OperationSession
                     break;
                 case "accounts-remove":
                     if (running) break;
+                    var removed = root.GetProperty("userId").GetString() ?? "";
+                    RefuseWhileCommitting((await LoreAccounts.List()).Where(account => account.UserId == removed).SelectMany(Domains));
                     running = true;
                     var ssoCleared = await LoreAccounts.Remove(root.GetProperty("authUrl").GetString() ?? "", root.GetProperty("userId").GetString() ?? "", request.ServerUrl());
                     running = false;
@@ -243,6 +268,90 @@ public sealed class OperationSession
             Log($"message failed: {exception}");
             SendError(exception);
         }
+    }
+
+    private const string AccountsChangedMessage = """{"type":"accounts-changed"}""";
+
+    // Checks what the selected account may do here and tells the page. Without a usable sign-in it
+    // opens the server's sign-in page at once (signInIfNeeded) and checks again after it; a
+    // canceled or failed sign-in leaves the window asking for one.
+    private async Task CheckAccess(bool signInIfNeeded, bool signInFirst = false)
+    {
+        var version = ++accessVersion;
+        AccessCheck result;
+        if (signInFirst)
+        {
+            result = new AccessCheck(AccessState.SignIn, access?.User ?? "", access?.Expired ?? false);
+        }
+        else
+        {
+            Send(new { type = "access", state = "checking" });
+            result = await CommitAccess.Check(request.RepositoryRoot(), ClientSettings.Load().SelectedAccount(request.ServerKey()), CancellationToken.None);
+            if (version != accessVersion || !host.IsOpen) return;
+        }
+        if (result.State == AccessState.SignIn && signInIfNeeded)
+        {
+            access = result;
+            Send(new { type = "access", state = "signingIn", user = result.User, expired = result.Expired, server = request.ServerKey() });
+            string failure;
+            try
+            {
+                running = true;
+                await LoreAccounts.Add(ServerSignInUrl(), _ => { }, SignIn);
+                running = false;
+                await CheckAccess(signInIfNeeded: false);
+                return;
+            }
+            catch (OperationCanceledException)
+            {
+                failure = "Sign-in was canceled.";
+            }
+            catch (Exception exception)
+            {
+                Log($"sign-in failed: {exception}");
+                failure = OperationError.UserMessage(exception, CompanionOperation.Accounts);
+            }
+            finally
+            {
+                running = false;
+            }
+            if (version != accessVersion || !host.IsOpen) return;
+            SendAccess(result, failure);
+            return;
+        }
+        SendAccess(result);
+    }
+
+    private void SendAccess(AccessCheck result, string failure = "")
+    {
+        access = result;
+        Send(new
+        {
+            type = "access",
+            state = result.State switch
+            {
+                AccessState.Write => "write",
+                AccessState.ReadOnly => "readOnly",
+                AccessState.SignIn => "signIn",
+                _ => "unknown",
+            },
+            user = result.User,
+            expired = result.Expired,
+            server = request.ServerKey(),
+            detail = failure.Length > 0 ? failure : result.Detail,
+        });
+    }
+
+    private static IEnumerable<string> Domains(StoredAccount account) =>
+        account.Domains.Split([',', ' '], StringSplitOptions.RemoveEmptyEntries);
+
+    // A revision and the push that sends it must go out as one user: Accounts leaves a server's
+    // sign-in alone while a commit to it runs in any window.
+    private static void RefuseWhileCommitting(IEnumerable<string> servers)
+    {
+        var committing = AccountActivity.ServersCommitting();
+        if (servers.FirstOrDefault(committing.Contains) is { } server)
+            throw new InvalidOperationException($"A commit to {server} is running. You can change the {server} sign-in when it finishes.");
     }
 
     private void SendError(Exception exception) => Send(new
@@ -352,6 +461,7 @@ public sealed class OperationSession
             var matches = accounts.Where(account => account.Domains.Split([',', ' '], StringSplitOptions.RemoveEmptyEntries).Contains(server, StringComparer.OrdinalIgnoreCase)).Take(2).ToArray();
             if (matches.Length == 1) selected = matches[0].UserId;
         }
+        var committing = AccountActivity.ServersCommitting();
         Send(new
         {
             type = "accounts",
@@ -362,8 +472,18 @@ public sealed class OperationSession
                 username = account.Username,
                 domains = account.Domains,
                 selected = account.UserId == selected,
+                committing = Domains(account).Any(committing.Contains),
             }),
+            committing = committing.Order().ToArray(),
         });
+        // While a commit runs, its server's sign-in stays locked here; the window sees when it ends.
+        if (committing.Count > 0) _ = RefreshAccountsWhenCommitsEnd(committing);
+    }
+
+    private async Task RefreshAccountsWhenCommitsEnd(IReadOnlySet<string> committing)
+    {
+        while (host.IsOpen && AccountActivity.ServersCommitting().SetEquals(committing)) await Task.Delay(2000);
+        if (host.IsOpen && !running) await SendAccounts();
     }
 
     /// <summary>Lore reports progress for every file it touches. Pushing one message per file
@@ -416,10 +536,15 @@ public sealed class OperationSession
         request.All = all;
         request.Excluded = excluded ?? [];
         var progress = new Throttled(Send);
+        var signInAndRetry = false;
+        IDisposable? committing = null;
         try
         {
             request.Validate();
+            if (request.Operation == CompanionOperation.Commit && choice.Length == 0 && access?.State is AccessState.SignIn or AccessState.ReadOnly)
+                throw new InvalidOperationException(access.State == AccessState.SignIn ? "Sign in to commit." : "This account can't commit to the repository.");
             running = true;
+            if (request.Operation is CompanionOperation.Commit or CompanionOperation.Resolve) committing = AccountActivity.CommitRunning(request.ServerKey());
             var outcome = await LoreOperations.ExecuteAsync(request, progress.Report, CancellationToken.None,
                 update => Send(new { type = "commit-progress", update }));
             Send(new { type = "complete", text = outcome.Summary ?? CompletionText(), warning = outcome.Warning });
@@ -442,13 +567,60 @@ public sealed class OperationSession
         catch (Exception exception)
         {
             Log($"{request.Operation} failed: {exception}");
-            SendError(exception);
+            // A private repository refuses a clone without a sign-in: sign in and clone again, once.
+            signInAndRetry = request.Operation == CompanionOperation.Clone && !retriedAfterSignIn
+                && (OperationError.NeedsSignIn(exception) || OperationError.IsAccessDenied(exception, request.Operation))
+                && !await HasSignIn(request.ServerKey());
+            if (!signInAndRetry) SendError(exception);
+            // The commit ran into a missing or expired sign-in after all: the window shows that,
+            // opens the sign-in page, and Retry commits what stays staged.
+            if (request.Operation == CompanionOperation.Commit && OperationError.NeedsSignIn(exception))
+                access = new AccessCheck(AccessState.SignIn, access?.User ?? "");
         }
         finally
         {
+            committing?.Dispose();
             progress.Flush();
             running = false;
         }
+        if (signInAndRetry) await SignInAndClone();
+        else if (request.Operation == CompanionOperation.Commit && access?.State == AccessState.SignIn) await CheckAccess(signInIfNeeded: true, signInFirst: true);
+    }
+
+    private bool retriedAfterSignIn;
+
+    private static async Task<bool> HasSignIn(string server) =>
+        (await LoreAccounts.List()).Any(account => Domains(account).Contains(server, StringComparer.OrdinalIgnoreCase));
+
+    // The server part of the repository URL: sign-in is per server, the clone URL names a repository.
+    private string ServerSignInUrl() =>
+        Uri.TryCreate(request.ServerUrl(), UriKind.Absolute, out var uri) ? $"{uri.Scheme}://{uri.Authority}" : request.ServerUrl();
+
+    private async Task SignInAndClone()
+    {
+        Send(new { type = "access", state = "signingIn", server = request.ServerKey() });
+        try
+        {
+            running = true;
+            await LoreAccounts.Add(ServerSignInUrl(), _ => { }, SignIn);
+        }
+        catch (OperationCanceledException)
+        {
+            running = false;
+            Send(new { type = "error", text = "The repository is private or doesn't exist. Sign in to clone it.", signIn = true });
+            return;
+        }
+        catch (Exception exception)
+        {
+            running = false;
+            Log($"sign-in failed: {exception}");
+            SendError(exception);
+            return;
+        }
+        running = false;
+        retriedAfterSignIn = true;
+        Send(new { type = "running" });
+        await Run(request.RepositoryUrl, request.TargetPath, request.Message, request.Choice, request.Files);
     }
 
     private string CompletionText() => request.Operation switch

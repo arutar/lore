@@ -19,7 +19,10 @@ import warningIcon from "../../shared/svg/warning.svg?url";
 
 const Operation = { Clone: 0, Sync: 1, Commit: 2, Stage: 3, Status: 4, History: 5, Lock: 6, Unlock: 7, Accounts: 8, Unstage: 9, Revert: 10, Resolve: 11 } as const;
 type OperationValue = typeof Operation[keyof typeof Operation];
-type StoredAccount = { authUrl: string; userId: string; username: string; domains: string; selected: boolean };
+type StoredAccount = { authUrl: string; userId: string; username: string; domains: string; selected: boolean; committing?: boolean };
+// Commit: what the selected account may do in the repository. "signingIn" while the server's
+// sign-in page is open; "unknown" when the check didn't finish, and the commit then decides.
+type Access = { state: "checking" | "write" | "readOnly" | "signIn" | "signingIn" | "unknown"; user?: string; expired?: boolean; server?: string; detail?: string };
 
 type InitMessage = {
   type: "init";
@@ -56,10 +59,16 @@ type HostMessage = InitMessage
   | { type: "complete"; text: string; warning?: boolean }
   | { type: "error"; text: string; accessDenied?: boolean; signIn?: boolean }
   | ChoiceMessage
-  | { type: "accounts"; items: StoredAccount[] }
+  | { type: "accounts"; items: StoredAccount[]; committing?: string[] }
+  | ({ type: "access" } & Access)
+  // Another window changed the accounts; the page hands it back so the host handles it in turn.
+  | { type: "accounts-changed" }
+  // The host started the operation itself, as a clone does again after signing in.
+  | { type: "running" }
   | { type: "directory"; path: string }
   | { type: "theme"; theme: string };
 type ClientMessage = { type: "ready" } | { type: "browse" } | { type: "cancel" } | { type: "accounts-open" }
+  | { type: "sign-in" } | { type: "accounts-changed" }
   | { type: "accounts-add"; remoteUrl: string } | { type: "accounts-select"; userId: string }
   | { type: "accounts-remove"; authUrl: string; userId: string } | { type: "theme-set"; theme: string }
   | { type: "changes-page"; folder: string; filter: string; offset: number; limit: number; search: boolean }
@@ -401,6 +410,36 @@ function useFitWindow() {
   }, []);
 }
 
+// Who the revision is recorded as, at the top right of the Commit window; Change opens Accounts.
+function AccountLine({ access, disabled }: { access: Access; disabled: boolean }) {
+  const user = <b>{access.user || "this account"}</b>;
+  const change = <button className="link-button" type="button" disabled={disabled} onClick={() => post({ type: "accounts-open" })}>Change</button>;
+  return <div className="account-line">{access.state === "checking" ? "Checking access…"
+    : access.state === "signingIn" ? "Signing in…"
+    : access.state === "signIn" ? (access.expired ? "Session expired" : "Not signed in")
+    : access.state === "readOnly" ? <>Signed in as {user} · {change}</>
+    : access.user ? <>Commit as {user} · {change}</> : change}</div>;
+}
+
+// What the access check means for this commit: the sign-in page is open, a sign-in is needed, the
+// account can only read, or the check couldn't reach the server.
+function AccessAlert({ access, hidden, action = "commit" }: { access: Access; hidden: boolean; action?: string }) {
+  if (hidden) return null;
+  const server = access.server || "the server";
+  if (access.state === "signingIn") return <div className="alert info" role="status"><img src={warningIcon} alt="" /><span>{access.expired
+    ? `Your sign-in to ${server} has expired. Sign in again in the window that opened.`
+    : `Sign in to ${server} to ${action}. The sign-in window is open.`}</span></div>;
+  if (access.state === "signIn") return <div className="alert error" role="alert"><img src={errorIcon} alt="" /><div className="alert-content">
+    <span>{access.detail ? `${access.detail} ` : ""}Sign in to {server} to commit: a revision records who made it.</span>
+    <button className="button secondary error-action" type="button" onClick={() => post({ type: "sign-in" })}>Sign in</button></div></div>;
+  if (access.state === "readOnly") return <div className="alert error" role="alert"><img src={errorIcon} alt="" /><div className="alert-content">
+    <span>{access.user || "This account"} can read this repository but can't commit to it. Sign in as another user, or ask a repository administrator for write access.</span>
+    <button className="button secondary error-action" type="button" onClick={() => post({ type: "accounts-open" })}>Accounts</button></div></div>;
+  if (access.state === "unknown") return <div className="alert warning" role="status"><img src={warningIcon} alt="" /><span>
+    Couldn't check access on {server}{access.detail ? ` (${access.detail})` : ""}. You can still commit; the server checks again when the revision is sent.</span></div>;
+  return null;
+}
+
 export default function App() {
   useFitWindow();
   const [config, setConfig] = useState<InitMessage | null>(null);
@@ -418,6 +457,8 @@ export default function App() {
   const [statuses, setStatuses] = useState<Record<string, number>>({});
   const [revisions, setRevisions] = useState<{ number: string; id: string }[]>([]);
   const [accounts, setAccounts] = useState<StoredAccount[]>([]);
+  const [committing, setCommitting] = useState<string[]>([]);
+  const [access, setAccess] = useState<Access | null>(null);
   const [theme, setTheme] = useState("midnight");
   const [question, setQuestion] = useState<ChoiceMessage | null>(null);
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
@@ -479,6 +520,19 @@ export default function App() {
         setTheme(data.theme);
       } else if (data.type === "accounts") {
         setAccounts(data.items);
+        setCommitting(data.committing ?? []);
+      } else if (data.type === "access") {
+        setAccess(data);
+        // A sign-in in progress or done replaces the error that asked for it.
+        if (data.state !== "signIn" && data.state !== "readOnly") { setError(""); setSignIn(false); setAccessDenied(false); }
+      } else if (data.type === "running") {
+        setRunning(true);
+        setError("");
+        setSignIn(false);
+        setAccessDenied(false);
+        setAccess(null);
+      } else if (data.type === "accounts-changed") {
+        post({ type: "accounts-changed" });
       } else if (data.type === "commit-progress") {
         setCommitProgress(data.update);
       } else if (data.type === "progress") {
@@ -521,6 +575,8 @@ export default function App() {
         setQuestion(data);
       } else if (data.type === "error") {
         setRunning(false);
+        // A clone's sign-in that ended in an error: the error says what to do now.
+        setAccess((current) => current?.state === "signingIn" && operationRef.current !== Operation.Commit ? null : current);
         setError(data.text);
         setAccessDenied(Boolean(data.accessDenied));
         setSignIn(Boolean(data.signIn));
@@ -557,10 +613,11 @@ export default function App() {
     <div className="account-list">
       {accounts.length === 0 ? <div className="summary">Not signed in. Enter a Lore server URL to sign in.</div> : accounts.map((account) => <div className="account-row" key={`${account.authUrl}:${account.userId}`}>
         <div className="account-info"><strong>{account.username || "Unknown user"}</strong><span>{account.domains || account.authUrl.replace(/^oidc\+/, "")}</span></div>
-        {account.selected ? <span className="selected-account">In use</span> : <button className="button secondary" disabled={running} onClick={() => { setRunning(true); setError(""); setSuccess(""); post({ type: "accounts-select", userId: account.userId }); }}>Use</button>}
-        <button className="button danger" disabled={running} title="Sign out and delete this sign-in from the computer" onClick={() => { setRunning(true); setError(""); setSuccess(""); post({ type: "accounts-remove", authUrl: account.authUrl, userId: account.userId }); }}>Sign out</button>
+        {account.selected ? <span className="selected-account">In use</span> : <button className="button secondary" disabled={running || account.committing} onClick={() => { setRunning(true); setError(""); setSuccess(""); post({ type: "accounts-select", userId: account.userId }); }}>Use</button>}
+        <button className="button danger" disabled={running || account.committing} title={account.committing ? "A commit to this server is running" : "Sign out and delete this sign-in from the computer"} onClick={() => { setRunning(true); setError(""); setSuccess(""); post({ type: "accounts-remove", authUrl: account.authUrl, userId: account.userId }); }}>Sign out</button>
       </div>)}
     </div>
+    {committing.length > 0 && <div className="alert warning" role="status"><img src={warningIcon} alt="" /><span>A commit to {committing.join(", ")} is running. You can change {committing.length > 1 ? "those sign-ins" : "its sign-in"} when it finishes.</span></div>}
     {running && <div className="progress" role="progressbar" aria-label="Waiting for browser sign-in"><span /></div>}
     {error && <div className="alert error" role="alert"><img src={errorIcon} alt="" /><span>{error}</span></div>}
     {success && <div className="alert success" role="status"><img src={successIcon} alt="" /><span>{success}</span></div>}
@@ -593,6 +650,9 @@ export default function App() {
     start({ ...config, repositoryUrl, targetPath, message: choice });
   };
   const statusCount = (name: string) => statuses[name] ?? 0;
+  const isCommit = config.operation === Operation.Commit;
+  // Commit waits for the access check; when it can't finish (server unreachable) the commit decides.
+  const canCommit = access !== null && (access.state === "write" || access.state === "unknown");
   // The question's files stay on the host: it asked about them and answers with the choice alone,
   // because a working copy's worth of paths would not fit a message.
   const answer = (choice: Choice, files: string[], danger?: boolean) => {
@@ -618,6 +678,7 @@ export default function App() {
       <header className="header">
         <img className="operation-icon" src={current.icon} alt="" />
         <div><h1>{current.title}</h1>{!(config.operation === Operation.Commit && running) && <p>{current.subtitle}</p>}</div>
+        {isCommit && access && <AccountLine access={access} disabled={running || access.state === "signingIn"} />}
       </header>
       <form onSubmit={submit}>
         {config.operation === Operation.Clone ? <>
@@ -669,7 +730,9 @@ export default function App() {
         </div>}
         {running && config.operation === Operation.Commit && <CommitActivity update={commitProgress} selected={selected} />}
         {running && config.operation !== Operation.Commit && <div className="progress" role="progressbar" aria-label="Running operation"><span /></div>}
-        {error && <div className="alert error" role="alert"><img src={errorIcon} alt="" /><div className="alert-content"><span>{error}</span>{(accessDenied || signIn) && <button className="button secondary error-action" type="button" onClick={() => post({ type: "accounts-open" })}>{signIn ? "Sign in" : "Sign in with another account"}</button>}</div></div>}
+        {(isCommit || access?.state === "signingIn") && !question && !success && access && <AccessAlert access={access} hidden={running && access.state !== "signingIn"} action={isCommit ? "commit" : "clone"} />}
+        {error && <div className="alert error" role="alert"><img src={errorIcon} alt="" /><div className="alert-content"><span>{error}</span>{(accessDenied || signIn) && <button className="button secondary error-action" type="button"
+          onClick={() => post(signIn && (isCommit || config.operation === Operation.Clone) ? { type: "sign-in" } : { type: "accounts-open" })}>{signIn ? "Sign in" : "Sign in with another account"}</button>}</div></div>}
         {success && <div className={`alert ${warning ? "warning" : "success"}`} role="status"><img src={warning ? warningIcon : successIcon} alt="" /><span>{success}</span></div>}
         {config.operation === Operation.Commit && error && logs.length > 0 && <details><summary>Operation log</summary><pre className="output">{logs.join("\n")}</pre></details>}
         {logs.length > 0 && config.operation !== Operation.Commit && config.operation !== Operation.History && <pre className="output" aria-live="polite">{logs.join("\n")}</pre>}
@@ -683,7 +746,7 @@ export default function App() {
               <button className="button primary" type="button" disabled={running} onClick={() => resolve("mine")}>{running ? "Working…" : "Keep my version"}</button>
             </> : config.operation === Operation.Revert && !error
               ? <button className="button danger solid" type="button" disabled={running} onClick={() => setConfirmation({ files: config.paths, text: discardText, action: "Discard changes", run: () => start({ ...config, repositoryUrl, targetPath, message }) })}>{running ? "Working…" : current.action}</button>
-              : <button className="button primary" type="submit" disabled={running || config.operation === Operation.Commit && (changes === null && !changesError || changes !== null && changes.total > 0 && selected === 0)}>{running ? "Working…" : error ? "Retry" : current.action}</button>}
+              : <button className="button primary" type="submit" disabled={running || isCommit && (!canCommit || changes === null && !changesError || changes !== null && changes.total > 0 && selected === 0)}>{running ? "Working…" : error ? "Retry" : current.action}</button>}
           </>}
         </footer>
       </form>
