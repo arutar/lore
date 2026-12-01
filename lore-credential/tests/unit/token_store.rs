@@ -397,6 +397,33 @@ async fn a_conditional_removal_leaves_a_token_another_process_stored() {
     assert!(removed.is_err(), "the given token was left in the store");
 }
 
+/// A sign-in another process stores after this process read the store is what this process reads
+/// next: the Companion signs in through `lore auth login` and then lists the sign-ins itself. The
+/// test stands in for the other process by writing the store's file as that process left it.
+#[tokio::test]
+async fn a_read_sees_a_token_another_process_stored() {
+    let _alone = STORE_FILE.write().await;
+    const ENDPOINT: &str = "https://auth.other-process.test.invalid/repository";
+    let file = store_file().expect("the token store's file");
+    store_user_token(ENDPOINT, "alice", "theirs", Vec::new())
+        .await
+        .expect("store the other process's token");
+    let theirs = std::fs::read(&file).expect("read the store holding the other process's token");
+    store_user_token(ENDPOINT, "alice", "mine-from-before", Vec::new())
+        .await
+        .expect("store this process's token");
+    let mine = load_user_token_from_store(ENDPOINT, "alice", vulnerable_all_tokens()).await;
+    assert_eq!(mine.ok().as_deref(), Some("mine-from-before"));
+
+    std::fs::write(&file, theirs).expect("store the token from another process");
+    let read = load_user_token_from_store(ENDPOINT, "alice", vulnerable_all_tokens()).await;
+    assert_eq!(read.ok().as_deref(), Some("theirs"));
+
+    remove_user_token_if(ENDPOINT, "alice", "theirs")
+        .await
+        .expect("remove the token");
+}
+
 /// Held exclusively by a test that rewrites the store's file directly, which would undo what a
 /// test writing through the store meanwhile stored, and shared by those.
 static STORE_FILE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());

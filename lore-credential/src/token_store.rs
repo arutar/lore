@@ -159,6 +159,43 @@ pub struct TokenMap {
 /// calls for other processes reads the store each caller names.
 static TOKEN_MAPS: OnceLock<Mutex<HashMap<PathBuf, Option<TokenMap>>>> = OnceLock::new();
 
+/// The modification time and length of a store's file when this process last read or wrote it,
+/// keyed like [`TOKEN_MAPS`]. Another process that signs in or out rewrites the file, and a read
+/// that finds it changed reads it again rather than answer from the cached map.
+static TOKEN_MAP_STAMPS: OnceLock<std::sync::Mutex<HashMap<PathBuf, Option<FileStamp>>>> =
+    OnceLock::new();
+
+/// What a store's file looked like: a write by any process changes it.
+type FileStamp = (std::time::SystemTime, u64);
+
+fn file_stamp(metadata: &fs::Metadata) -> Option<FileStamp> {
+    Some((metadata.modified().ok()?, metadata.len()))
+}
+
+/// The stamp of the store's file as it is now, `None` when it doesn't exist.
+fn current_stamp() -> Option<FileStamp> {
+    let path = token_map_path(false).ok()?;
+    file_stamp(&fs::metadata(path).ok()?)
+}
+
+/// Records how the store's file looked when this process read or wrote it.
+fn record_stamp(stamp: Option<FileStamp>) {
+    let stamps = TOKEN_MAP_STAMPS.get_or_init(Default::default);
+    if let Ok(mut stamps) = stamps.lock() {
+        stamps.insert(cache_key(), stamp);
+    }
+}
+
+/// Whether the store's file changed since this process last read or wrote it.
+fn changed_on_disk() -> bool {
+    let recorded = TOKEN_MAP_STAMPS
+        .get_or_init(Default::default)
+        .lock()
+        .ok()
+        .and_then(|stamps| stamps.get(&cache_key()).copied());
+    recorded.is_some_and(|recorded| recorded != current_stamp())
+}
+
 pub fn tokens_only_for_recipient_domain(domain: String) -> impl FnMut(&&IdentityToken) -> bool {
     move |item: &&IdentityToken| {
         // backwards compatibility with old `IdentityToken` that don't have the acceptable_root_domains
@@ -191,15 +228,24 @@ async fn cached_token_map() -> MappedMutexGuard<'static, Option<TokenMap>> {
     MutexGuard::map(maps, |maps| maps.entry(cache_key()).or_default())
 }
 
-/// The cached token map, read from the store first when it is not cached. `None` when the store
-/// cannot be read.
+/// The cached token map, read from the store first when it is not cached or when another process
+/// changed the store's file since. `None` when the store cannot be read.
 async fn loaded_token_map() -> MappedMutexGuard<'static, Option<TokenMap>> {
     let mut store = cached_token_map().await;
-    if store.is_none()
+    if (store.is_none() || changed_on_disk())
         && let Ok(guard) = lock_token_map().await
-        && let Ok(loaded_map) = load_token_map(&guard)
     {
-        store.replace(loaded_map);
+        match load_token_map(&guard) {
+            Ok(loaded_map) => {
+                store.replace(loaded_map);
+            }
+            // Another process deleted the store (`lore auth clear`): nothing is signed in.
+            Err(_) if current_stamp().is_none() => {
+                store.take();
+                record_stamp(None);
+            }
+            Err(_) => {}
+        }
     }
     store
 }
@@ -480,6 +526,7 @@ fn load_token_map(_guard: &FSLock) -> Result<TokenMap, TokenStoreError> {
         TokenStoreError::internal_with_context(err, "Failed to load token map")
     })?;
     lore_trace!("Loaded token map {config:?}");
+    record_stamp(config_file.metadata().ok().as_ref().and_then(file_stamp));
 
     Ok(config)
 }
@@ -516,7 +563,10 @@ fn store_token_map(_guard: &FSLock, token_map: &TokenMap) -> Result<(), TokenSto
         .map_err(|e| {
             lore_warn!("Failed to store token map: {e}");
             TokenStoreError::internal_with_context(e, "Failed to store token map")
-        })
+        })?;
+    // This process's own write needn't be read back.
+    record_stamp(config_file.metadata().ok().as_ref().and_then(file_stamp));
+    Ok(())
 }
 
 /// Where the encryption key lives: what `LORE_AUTH_STORE` names, and the secure store where it is
